@@ -908,6 +908,11 @@ TEST_F(VirtualHidDeviceTest, TranslatesMouseAndKeyboardInput) {
   platf::virtualhid::keyboard_update(*context(), 0x41, true, SS_KBE_FLAG_NON_NORMALIZED);
   keyboard_event = context()->keyboard->last_submitted_event();
   EXPECT_FALSE(keyboard_event.uses_normalized_key_code);
+  platf::virtualhid::keyboard_update(*context(), 0x2C, false, 0, true);
+  EXPECT_FALSE(context()->keyboard->last_submitted_event().extended);
+  platf::virtualhid::keyboard_update(*context(), 0x2C, true, 0, true);
+  keyboard_event = context()->keyboard->last_submitted_event();
+  EXPECT_FALSE(keyboard_event.extended);
 #else
   EXPECT_FALSE(keyboard_event.uses_normalized_key_code);
   EXPECT_FALSE(keyboard_event.prefer_native_scan_code);

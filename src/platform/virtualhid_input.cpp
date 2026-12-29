@@ -365,6 +365,11 @@ namespace platf::virtualhid {
 #ifdef _WIN32
       event.uses_normalized_key_code = (static_cast<std::byte>(flags) & static_cast<std::byte>(SS_KBE_FLAG_NON_NORMALIZED)) == std::byte {};
       event.prefer_native_scan_code = config::input.always_send_scancodes;
+      // Clients mark Print Screen as extended, but its scan code in the layout table (0x54) has no extended
+      // variant. Windows would drop the key.
+      if (constexpr std::uint16_t vkey_snapshot = 0x2C; modcode == vkey_snapshot) {
+        event.extended = false;
+      }
 #else
       (void) flags;
 #endif
