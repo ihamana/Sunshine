@@ -11,6 +11,7 @@ extern "C" {
 }
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <format>
@@ -609,6 +610,21 @@ namespace rtsp_stream {
       return (int) _session_slots->size();
     }
 
+    /**
+     * @brief Check whether a client is streaming.
+     *
+     * @param cert PEM certificate of the paired client.
+     * @return `true` when a session of this client is starting or running.
+     */
+    bool has_active_session(std::string_view cert) {
+      using enum stream::session::state_e;
+      auto lg = _session_slots.lock();
+      return !cert.empty() && std::ranges::any_of(*_session_slots, [cert](const auto &session) {
+        const auto state = stream::session::state(*session);
+        return stream::session::client_cert(*session) == cert && (state == STARTING || state == RUNNING);
+      });
+    }
+
     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
 
     /**
@@ -724,6 +740,10 @@ namespace rtsp_stream {
     server.clear(false);
 
     return server.session_count();
+  }
+
+  bool has_active_session(std::string_view cert) {
+    return server.has_active_session(cert);
   }
 
   void terminate_sessions() {

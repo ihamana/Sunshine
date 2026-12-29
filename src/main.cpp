@@ -32,6 +32,7 @@
 #endif
 
 // local includes
+#include "clipboard.h"
 #include "confighttp.h"
 #include "display_device.h"
 #include "entry_handler.h"
@@ -237,6 +238,11 @@ int main(int argc, char *argv[]) {
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 
   setlocale(LC_ALL, "C");
+
+  // The service starts itself as the desktop user to read the clipboard.
+  if (argc == 2 && argv[1] == clipboard::READER_ARGUMENT) {
+    return clipboard::run_reader();
+  }
 #endif
 
 #pragma GCC diagnostic push

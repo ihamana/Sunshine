@@ -130,6 +130,14 @@ namespace rtsp_stream {
   int session_count();
 
   /**
+   * @brief Check whether a client is streaming.
+   *
+   * @param cert PEM certificate of the paired client.
+   * @return `true` when a session of this client is starting or running.
+   */
+  bool has_active_session(std::string_view cert);
+
+  /**
    * @brief Terminates all running streaming sessions.
    */
   void terminate_sessions();

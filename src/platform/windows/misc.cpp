@@ -311,12 +311,6 @@ namespace platf {
     return ret;
   }
 
-  /**
-   * @brief Obtain the current sessions user's primary token with elevated privileges.
-   * @return The user's token. If user has admin capability it will be elevated, otherwise it will be a limited token. On error, `nullptr`.
-   *
-   * @param elevated Whether the command should run with elevated privileges.
-   */
   HANDLE retrieve_users_token(bool elevated) {
     DWORD consoleSessionId;
     HANDLE userToken;
@@ -423,10 +417,6 @@ namespace platf {
     return true;
   }
 
-  /**
-   * @brief Check if the current process is running with system-level privileges.
-   * @return `true` if the current process has system-level privileges, `false` otherwise.
-   */
   bool is_running_as_system() {
     BOOL ret;
     PSID SystemSid;
@@ -578,12 +568,6 @@ namespace platf {
     }
   }
 
-  /**
-   * @brief Impersonate the current user and invoke the callback function.
-   * @param user_token A handle to the user's token that was obtained from the shell.
-   * @param callback A function that will be executed while impersonating the user.
-   * @return Object that will store any error that occurred during the impersonation
-   */
   std::error_code impersonate_current_user(HANDLE user_token, std::function<void()> callback) {
     std::error_code ec;
     // Impersonate the user when launching the process. This will ensure that appropriate access

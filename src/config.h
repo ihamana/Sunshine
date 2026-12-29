@@ -326,6 +326,9 @@ namespace config {
 
     bool high_resolution_scrolling;  ///< Enable high-resolution mouse-wheel events.
     bool native_pen_touch;  ///< Enable native pen and touch injection.
+
+    bool clipboard_sync;  ///< Synchronize the clipboard with streaming clients.
+    int clipboard_file_limit;  ///< Largest total size of copied files in MiB. Zero disables file transfers.
   };
 
   namespace flag {

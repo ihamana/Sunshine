@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -23,6 +24,7 @@
 #include <Simple-Web-Server/server_https.hpp>
 
 // local includes
+#include "clipboard.h"
 #include "crypto.h"
 
 /**
@@ -404,6 +406,22 @@ namespace nvhttp {
       const std::string &certificate_file,
       const std::string &private_key_file,
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+    );
+
+    /**
+     * @brief Create the production HTTPS server with client verification and the clipboard endpoints.
+     *
+     * @param certificate_file Path to the server certificate PEM file.
+     * @param private_key_file Path to the matching private key PEM file.
+     * @param service Clipboard service used by the endpoints. It must outlive the server.
+     * @param is_streaming Decides whether the client with a certificate is streaming.
+     * @return HTTPS server ready to start.
+     */
+    std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_clipboard_server(
+      const std::string &certificate_file,
+      const std::string &private_key_file,
+      clipboard::service_t &service,
+      std::function<bool(std::string_view)> is_streaming
     );
 
     /**

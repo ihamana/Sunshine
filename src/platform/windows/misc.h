@@ -7,8 +7,10 @@
 // standard includes
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 // platform includes
@@ -29,6 +31,30 @@ namespace platf {
    * @return true when the thread desktop was synchronized successfully.
    */
   HDESK syncThreadDesktop();
+
+  /**
+   * @brief Check if the current process is running with system-level privileges.
+   *
+   * @return `true` if the current process has system-level privileges, `false` otherwise.
+   */
+  bool is_running_as_system();
+
+  /**
+   * @brief Obtain the current sessions user's primary token.
+   *
+   * @param elevated Whether the token should have elevated privileges if the user has admin capability.
+   * @return The user's token, which the caller must close. On error, `nullptr`.
+   */
+  HANDLE retrieve_users_token(bool elevated);
+
+  /**
+   * @brief Impersonate the current user and invoke the callback function.
+   *
+   * @param user_token A handle to the user's token that was obtained from the shell.
+   * @param callback A function that will be executed while impersonating the user.
+   * @return Object that will store any error that occurred during the impersonation.
+   */
+  std::error_code impersonate_current_user(HANDLE user_token, std::function<void()> callback);
 
   /**
    * @brief Build a command that delegates URL activation to the Windows shell.

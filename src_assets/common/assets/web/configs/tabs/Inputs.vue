@@ -348,6 +348,24 @@ watch(
               v-model="config.native_pen_touch"
               default="true"
     ></Checkbox>
+
+    <!-- Clipboard synchronization -->
+    <template v-if="platform === 'windows'">
+      <hr />
+      <Checkbox class="mb-3"
+                id="clipboard_sync"
+                locale-prefix="config"
+                v-model="config.clipboard_sync"
+                default="true"
+      ></Checkbox>
+
+      <!-- Clipboard file limit -->
+      <div class="mb-3" v-if="config.clipboard_sync === 'enabled'">
+        <label for="clipboard_file_limit" class="form-label">{{ $t('config.clipboard_file_limit') }}</label>
+        <input type="number" min="0" max="1048576" class="form-control" id="clipboard_file_limit" placeholder="10240" v-model="config.clipboard_file_limit" />
+        <div class="form-text">{{ $t('config.clipboard_file_limit_desc') }}</div>
+      </div>
+    </template>
   </div>
 </template>
 

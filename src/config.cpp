@@ -867,6 +867,9 @@ namespace config {
     true,  // always send scancodes
     true,  // high resolution scrolling
     true,  // native pen/touch support
+
+    true,  // clipboard synchronization
+    10240,  // clipboard file limit in MiB
   };
 
   sunshine_t::updates_t::updates_t():
@@ -2001,6 +2004,9 @@ namespace config {
 
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
+
+    bool_f(vars, "clipboard_sync", input.clipboard_sync);
+    int_between_f(vars, "clipboard_file_limit", input.clipboard_file_limit, {0, 1048576});
 
     // Both flags can affect which release gets installed. Keep legacy numeric shorthand out of update decisions.
     const auto update_flag = [](std::string &value) {

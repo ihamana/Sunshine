@@ -1034,6 +1034,60 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### clipboard_sync
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Synchronize the clipboard with clients while they are streaming. Text, images and files copied on
+            either computer can be pasted on the other one. Content that applications mark as private, such as passwords copied from a
+            password manager, is not sent.
+            @note{This requires a Moonlight client with clipboard support.}
+            @caution{Applies to Windows only.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            clipboard_sync = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### clipboard_file_limit
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            The largest total size, in MiB, of files and folders copied at once. Files are transferred as soon as they
+            are copied, and can be pasted once the transfer has finished. They are compressed on slow connections
+            when that makes them smaller. Set to 0 to synchronize text
+            and images only.
+            @caution{Applies to Windows only.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            10240
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            clipboard_file_limit = 10240
+            @endcode</td>
+    </tr>
+</table>
+
 ### keybindings
 
 <table>
