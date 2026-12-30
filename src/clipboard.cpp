@@ -36,6 +36,9 @@ namespace clipboard {
     constexpr std::size_t MAX_COMPONENT_SIZE = 255;  ///< Longest file name accepted, in bytes.
     constexpr std::size_t KEPT_TRANSFERS = 2;  ///< Received transfers kept so that a paste in progress can finish.
     constexpr std::uint64_t RESERVED_DISK_SPACE = 256 * 1024 * 1024;  ///< Disk space left free by a transfer.
+    constexpr std::size_t KEPT_LISTS = 4;  ///< Replaced lists of copied files kept so that a paste in progress can finish.
+    constexpr std::size_t MAX_OFFERS = 4;  ///< Most file offers of one client, including replaced ones that are still being pasted.
+    constexpr std::size_t MAX_OFFERED_PATH = 259;  ///< Longest path that Windows accepts for offered files, in UTF-16 units.
     constexpr auto STALE_AGE = 24h;  ///< Age at which files left by an earlier run are deleted.
     constexpr auto SUBSCRIBER_TIMEOUT = 60s;  ///< Time after the last poll during which host changes are still read.
 
@@ -201,7 +204,7 @@ namespace clipboard {
             return false;
           }
           total += size;
-          entries.push_back({relative, size, false, source});
+          entries.push_back({relative, size, false, source, fs::last_write_time(source, ec)});
           return true;
         }
 
@@ -376,6 +379,14 @@ namespace clipboard {
     return size->get<std::uint64_t>();
   }
 
+  std::string to_json(const std::optional<read_request_t> &request) {
+    auto json = nlohmann::json::object();
+    if (request) {
+      json = {{"offer", request->offer}, {"request", request->request}, {"index", request->index}, {"offset", request->offset}, {"length", request->length}};
+    }
+    return json.dump();
+  }
+
   std::optional<std::string> compress_chunk(const std::string_view data) {
     // Without enough space zlib gives up early, so this also skips data that hardly shrinks.
     std::string compressed(data.size() - data.size() / 10, '\0');
@@ -423,7 +434,7 @@ namespace clipboard {
     if (!backend) {
       return 0;
     }
-    return SUPPORT_TEXT | SUPPORT_IMAGES | (options.max_file_bytes > 0 ? SUPPORT_FILES | SUPPORT_COMPRESSION : 0);
+    return SUPPORT_TEXT | SUPPORT_IMAGES | (options.max_file_bytes > 0 ? SUPPORT_FILES | SUPPORT_COMPRESSION | SUPPORT_DEFERRED_FILES : 0);
   }
 
   void service_t::stop() {
@@ -483,6 +494,8 @@ namespace clipboard {
 
     // Release pending HTTP responses while the server is still alive.
     waiters.clear();
+    providers.clear();
+    offers.clear();
     while (!transfers.empty()) {
       discard(std::string {transfers.begin()->first});
     }
@@ -498,6 +511,9 @@ namespace clipboard {
     }
     for (const auto &[client, transfer] : transfers) {
       deadline = std::min(deadline, transfer.deadline);
+    }
+    for (const auto &[client, provider] : providers) {
+      deadline = std::min(deadline, provider.callback ? provider.pull_deadline : provider.deadline);
     }
     return deadline;
   }
@@ -525,6 +541,19 @@ namespace clipboard {
     for (const auto &client : expired) {
       BOOST_LOG(info) << "Clipboard: discarding an abandoned transfer"sv;
       discard(client);
+    }
+
+    expired.clear();
+    for (auto &[client, provider] : providers) {
+      if (provider.callback && now >= provider.pull_deadline) {
+        std::exchange(provider.callback, nullptr)(status_e::ok, std::nullopt);
+      } else if (!provider.callback && now >= provider.deadline) {
+        expired.push_back(client);
+      }
+    }
+    for (const auto &client : expired) {
+      BOOST_LOG(info) << "Clipboard: withdrawing the files of a client that is gone"sv;
+      remove_offers(client);
     }
   }
 
@@ -565,6 +594,12 @@ namespace clipboard {
 
   void service_t::publish(state_t state) {
     state.sequence = current.sequence + 1;
+    if (std::exchange(current_pasted, false)) {
+      replaced.push_back(std::move(current));
+      if (replaced.size() > KEPT_LISTS) {
+        replaced.pop_front();
+      }
+    }
     current = std::move(state);
     for (const auto &[client, waiter] : std::exchange(waiters, {})) {
       answer(client, waiter);
@@ -597,11 +632,11 @@ namespace clipboard {
     });
   }
 
-  void service_t::read_file(const std::uint64_t sequence, const std::size_t index, const std::uint64_t offset, const std::size_t length, const bool compress, data_callback_t callback) {
-    post([this, sequence, index, offset, length, compress, callback = std::move(callback)]() {
+  void service_t::read_file(const std::uint64_t sequence, const std::size_t index, const std::uint64_t offset, const std::size_t length, const bool compress, const bool pasting, data_callback_t callback) {
+    post([this, sequence, index, offset, length, compress, pasting, callback = std::move(callback)]() {
       last_poll = clock_t::now();
       std::string data;
-      const auto status = load_chunk(sequence, index, offset, length, data);
+      const auto status = load_chunk(sequence, index, offset, length, pasting, data);
       if (compress && status == status_e::ok) {
         if (auto compressed = compress_chunk(data)) {
           data = std::move(*compressed);
@@ -614,17 +649,25 @@ namespace clipboard {
     });
   }
 
-  status_e service_t::load_chunk(const std::uint64_t sequence, const std::size_t index, const std::uint64_t offset, const std::size_t length, std::string &data) {
+  status_e service_t::load_chunk(const std::uint64_t sequence, const std::size_t index, const std::uint64_t offset, const std::size_t length, const bool pasting, std::string &data) {
     if (sequence == current.sequence && current.kind == kind_e::image) {
       return load_image_chunk(index, offset, length, data);
     }
-    if (sequence != current.sequence || current.kind != kind_e::files) {
+    const auto *state = &current;
+    if (pasting && sequence != current.sequence) {
+      const auto it = std::ranges::find(replaced, sequence, &state_t::sequence);
+      state = it != replaced.end() ? &*it : state;
+    }
+    if (sequence != state->sequence || state->kind != kind_e::files) {
       return status_e::conflict;
     }
-    if (index >= current.entries.size() || current.entries[index].directory) {
+    if (index >= state->entries.size() || state->entries[index].directory) {
       return status_e::not_found;
     }
-    const auto &entry = current.entries[index];
+    if (pasting && state == &current) {
+      current_pasted = true;
+    }
+    const auto &entry = state->entries[index];
     if (offset > entry.size || length > MAX_CHUNK_SIZE) {
       return status_e::bad_request;
     }
@@ -632,6 +675,11 @@ namespace clipboard {
     data.resize(static_cast<std::size_t>(std::min<std::uint64_t>(length, entry.size - offset)));
     auto complete = false;
     const auto impersonated = backend->run_as_user([&]() {
+      std::error_code ec;
+      // Never mix the content of different versions in one pasted file.
+      if (pasting && state->origin.empty() && (fs::file_size(entry.source, ec) != entry.size || ec || fs::last_write_time(entry.source, ec) != entry.modified || ec)) {
+        return;
+      }
       std::ifstream stream {entry.source, std::ios::binary};
       stream.seekg(static_cast<std::streamoff>(offset));
       stream.read(data.data(), static_cast<std::streamsize>(data.size()));
@@ -908,12 +956,202 @@ namespace clipboard {
 
   void service_t::cancel(std::string client, std::string id, status_callback_t callback) {
     post([this, client = std::move(client), id = std::move(id), callback = std::move(callback)]() {
-      const auto found = find_transfer(client, id) != nullptr;
+      auto found = find_transfer(client, id) != nullptr;
       if (found) {
         discard(client);
+      } else if (auto *offer = find_offer(client, id)) {
+        offer->waiting.clear();
+        offer->sent.clear();
+        offer->files->cancel();
+        found = true;
       }
       callback(found ? status_e::ok : status_e::not_found);
     });
+  }
+
+  void service_t::offer_deferred(std::string client, std::vector<entry_t> entries, data_callback_t callback) {
+    post([this, client = std::move(client), entries = std::move(entries), callback = std::move(callback)]() mutable {
+      std::string id;
+      const auto status = begin_offer(client, std::move(entries), id);
+      callback(status, id);
+    });
+  }
+
+  status_e service_t::begin_offer(const std::string &client, std::vector<entry_t> entries, std::string &id) {
+    // This replaces files that the client is still sending.
+    discard(client);
+
+    std::uint64_t total = 0;
+    for (const auto &entry : entries) {
+      if (entry.size > options.max_file_bytes - total) {
+        return status_e::too_large;
+      }
+      total += entry.size;
+      if (from_utf8(entry.path).u16string().size() > MAX_OFFERED_PATH) {
+        return status_e::bad_request;
+      }
+    }
+    id = make_id();
+    if (options.max_file_bytes == 0 || id.empty()) {
+      return status_e::failed;
+    }
+
+    auto oldest = offers.end();
+    std::size_t count = 0;
+    for (auto it = offers.begin(); it != offers.end(); ++it) {
+      if (it->second.client == client) {
+        ++count;
+        oldest = oldest == offers.end() || it->second.number < oldest->second.number ? it : oldest;
+      }
+    }
+    if (count >= MAX_OFFERS) {
+      offers.erase(oldest);
+    }
+
+    auto files = backend->offer_files(entries, {[this, id](const std::uint32_t request, const std::size_t index, const std::uint64_t offset) {
+                                                  post([this, id, request, index, offset]() {
+                                                    add_request(id, request, index, offset);
+                                                  });
+                                                },
+                                                [this, id]() {
+                                                  post([this, id]() {
+                                                    offers.erase(id);
+                                                  });
+                                                }});
+    if (!files) {
+      return status_e::failed;
+    }
+    platform_sequence = backend->sequence();
+    BOOST_LOG(info) << "Clipboard: a client offers "sv << entries.size() << " files and directories"sv;
+    offers.emplace(id, offer_t {client, ++last_offer, std::move(entries), std::move(files), {}, {}});
+    providers[client].deadline = clock_t::now() + options.transfer_timeout;
+
+    // Other clients can't get the files, because their content isn't on the host.
+    state_t state;
+    state.origin = client;
+    publish(std::move(state));
+    return status_e::ok;
+  }
+
+  void service_t::add_request(const std::string &id, const std::uint32_t request, const std::size_t index, const std::uint64_t offset) {
+    const auto it = offers.find(id);
+    if (it == offers.end()) {
+      return;
+    }
+    auto &offer = it->second;
+    if (index >= offer.entries.size() || offset >= offer.entries[index].size) {
+      offer.files->supply(request, std::nullopt);
+      return;
+    }
+    if (offset == 0) {
+      BOOST_LOG(info) << "Clipboard: pasting an offered file: size "sv << offer.entries[index].size;
+    }
+    offer.waiting.push_back({id, request, index, offset, std::min<std::uint64_t>(MAX_CHUNK_SIZE, offer.entries[index].size - offset)});
+    send_request(offer.client);
+  }
+
+  void service_t::send_request(const std::string &client) {
+    const auto provider = providers.find(client);
+    if (provider == providers.end() || !provider->second.callback) {
+      return;
+    }
+    for (auto &[id, offer] : offers) {
+      if (offer.client == client && !offer.waiting.empty()) {
+        const auto request = offer.waiting.front();
+        offer.waiting.pop_front();
+        offer.sent.emplace(request.request, request);
+        std::exchange(provider->second.callback, nullptr)(status_e::ok, request);
+        return;
+      }
+    }
+  }
+
+  void service_t::pull(std::string client, request_callback_t callback) {
+    post([this, client = std::move(client), callback = std::move(callback)]() mutable {
+      auto found = false;
+      for (auto &[id, offer] : offers) {
+        if (offer.client == client) {
+          found = true;
+          for (const auto &[number, request] : std::exchange(offer.sent, {})) {
+            offer.waiting.push_front(request);
+          }
+        }
+      }
+      const auto it = providers.find(client);
+      // A new request supersedes one whose connection was probably lost.
+      if (it != providers.end() && it->second.callback) {
+        std::exchange(it->second.callback, nullptr)(status_e::ok, std::nullopt);
+      }
+      if (!found) {
+        if (it != providers.end()) {
+          providers.erase(it);
+        }
+        callback(status_e::not_found, std::nullopt);
+        return;
+      }
+      const auto now = clock_t::now();
+      providers[client] = {now + options.transfer_timeout, now + options.poll_timeout, std::move(callback)};
+      send_request(client);
+    });
+  }
+
+  void service_t::supply(std::string client, std::string id, const std::uint32_t request, std::optional<std::string> data, const std::optional<std::uint64_t> uncompressed_size, status_callback_t callback) {
+    post([this, client = std::move(client), id = std::move(id), request, data = std::move(data), uncompressed_size, callback = std::move(callback)]() mutable {
+      auto *offer = find_offer(client, id);
+      if (!offer) {
+        callback(status_e::not_found);
+        return;
+      }
+      providers[client].deadline = clock_t::now() + options.transfer_timeout;
+      callback(answer_request(*offer, request, std::move(data), uncompressed_size));
+    });
+  }
+
+  status_e service_t::answer_request(offer_t &offer, const std::uint32_t request, std::optional<std::string> data, const std::optional<std::uint64_t> uncompressed_size) {
+    const auto it = offer.sent.find(request);
+    if (it == offer.sent.end()) {
+      return status_e::not_found;
+    }
+    const auto length = it->second.length;
+    offer.sent.erase(it);
+    if (!data) {
+      BOOST_LOG(warning) << "Clipboard: the client couldn't read an offered file"sv;
+      offer.files->supply(request, std::nullopt);
+      return status_e::ok;
+    }
+    if (uncompressed_size) {
+      data = decompress_chunk(*data, *uncompressed_size);
+    }
+    if (!data || data->empty() || data->size() > length) {
+      offer.files->supply(request, std::nullopt);
+      return status_e::bad_request;
+    }
+    offer.files->supply(request, std::move(data));
+    return status_e::ok;
+  }
+
+  void service_t::withdraw(std::string client, status_callback_t callback) {
+    post([this, client = std::move(client), callback = std::move(callback)]() {
+      remove_offers(client);
+      callback(status_e::ok);
+    });
+  }
+
+  void service_t::remove_offers(const std::string &client) {
+    std::erase_if(offers, [&client](const auto &item) {
+      return item.second.client == client;
+    });
+    if (const auto it = providers.find(client); it != providers.end()) {
+      if (it->second.callback) {
+        it->second.callback(status_e::not_found, std::nullopt);
+      }
+      providers.erase(it);
+    }
+  }
+
+  service_t::offer_t *service_t::find_offer(const std::string &client, const std::string &id) {
+    const auto it = offers.find(id);
+    return it != offers.end() && it->second.client == client ? &it->second : nullptr;
   }
 
   service_t::transfer_t *service_t::find_transfer(const std::string &client, const std::string &id) {

@@ -48,6 +48,10 @@
 #include "upnp.h"
 #include "video.h"
 
+#ifdef _WIN32
+  #include "platform/windows/virtual_files.h"
+#endif
+
 using namespace std::literals;
 
 std::map<int, std::function<void()>> signal_handlers;  ///< Signal handlers.
@@ -242,6 +246,10 @@ int main(int argc, char *argv[]) {
   // The service starts itself as the desktop user to read the clipboard.
   if (argc == 2 && argv[1] == clipboard::READER_ARGUMENT) {
     return clipboard::run_reader();
+  }
+  // It does the same to offer files that are transferred when they are pasted.
+  if (argc == 2 && argv[1] == platf::virtual_files::HELPER_ARGUMENT) {
+    return platf::virtual_files::run_helper();
   }
 #endif
 

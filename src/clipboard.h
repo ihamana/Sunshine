@@ -34,6 +34,7 @@ namespace clipboard {
   constexpr std::uint32_t SUPPORT_FILES = 0x2;  ///< Capability bit advertised when files can be synchronized.
   constexpr std::uint32_t SUPPORT_IMAGES = 0x4;  ///< Capability bit advertised when images can be synchronized.
   constexpr std::uint32_t SUPPORT_COMPRESSION = 0x8;  ///< Capability bit advertised when file chunks can be compressed.
+  constexpr std::uint32_t SUPPORT_DEFERRED_FILES = 0x10;  ///< Capability bit advertised when files can be transferred while they are pasted.
 
   /**
    * @brief Kinds of clipboard content offered to clients.
@@ -67,6 +68,7 @@ namespace clipboard {
     std::uint64_t size = 0;  ///< File size in bytes, or zero for a directory.
     bool directory = false;  ///< Whether this entry is a directory.
     std::filesystem::path source;  ///< Local path of the entry. Never sent to clients.
+    std::filesystem::file_time_type modified {};  ///< Time of the last change when the entry was listed.
   };
 
   /**
@@ -89,6 +91,47 @@ namespace clipboard {
     std::vector<entry_t> entries;  ///< File list when `kind` is `files`.
     std::string origin;  ///< Certificate of the client that supplied the content, or empty for the host.
     std::string image;  ///< PNG data when `kind` is `image`.
+  };
+
+  /**
+   * @brief Part of an offered file that is wanted by an application on the host.
+   */
+  struct read_request_t {
+    std::string offer;  ///< Identifier of the offer.
+    std::uint32_t request = 0;  ///< Identifier of the request within that offer.
+    std::size_t index = 0;  ///< Index of the file in the offered list.
+    std::uint64_t offset = 0;  ///< Offset of the first byte.
+    std::uint64_t length = 0;  ///< Most bytes accepted. The client decides how much it sends.
+  };
+
+  /**
+   * @brief Receives events of files offered on the platform clipboard. The functions are called from any thread.
+   */
+  struct offer_callbacks_t {
+    std::function<void(std::uint32_t, std::size_t, std::uint64_t)> on_request;  ///< Receives a request identifier, the index of a file and an offset.
+    std::function<void()> on_finished;  ///< Called when no application can use the files anymore.
+  };
+
+  /**
+   * @brief Files on the platform clipboard whose content is requested when they are pasted.
+   * @details Destroying the offer removes the files from the clipboard and fails a paste in progress.
+   */
+  class file_offer_t {
+  public:
+    virtual ~file_offer_t() = default;
+
+    /**
+     * @brief Answer a request.
+     *
+     * @param request Identifier of the request.
+     * @param data Any number of bytes from the requested offset, or `std::nullopt` when the file can't be read.
+     */
+    virtual void supply(std::uint32_t request, std::optional<std::string> data) = 0;
+
+    /**
+     * @brief Fail the paste in progress. The files can be pasted again.
+     */
+    virtual void cancel() = 0;
   };
 
   /**
@@ -135,6 +178,15 @@ namespace clipboard {
      * @return `true` on success.
      */
     virtual bool write_image(const std::string &png) = 0;
+
+    /**
+     * @brief Replace the clipboard with files whose content is requested when they are pasted.
+     *
+     * @param entries Validated file list.
+     * @param callbacks Receives requests for file content.
+     * @return Offer, or `nullptr` on failure.
+     */
+    virtual std::unique_ptr<file_offer_t> offer_files(const std::vector<entry_t> &entries, offer_callbacks_t callbacks) = 0;
 
     /**
      * @brief Get the directory that holds received files.
@@ -211,6 +263,14 @@ namespace clipboard {
   std::optional<std::uint64_t> parse_image_offer(std::string_view json);
 
   /**
+   * @brief Serialize a request for the content of an offered file.
+   *
+   * @param request Request to serialize, or `std::nullopt` when nothing is wanted yet.
+   * @return JSON document.
+   */
+  std::string to_json(const std::optional<read_request_t> &request);
+
+  /**
    * @brief Compress a chunk with zlib, favoring speed over size.
    *
    * @param data Data to compress.
@@ -235,6 +295,7 @@ namespace clipboard {
   public:
     using state_callback_t = std::function<void(const state_t &)>;  ///< Receives the result of a poll.
     using status_callback_t = std::function<void(status_e)>;  ///< Receives the result of a simple request.
+    using request_callback_t = std::function<void(status_e, const std::optional<read_request_t> &)>;  ///< Receives a request for file content, if there is one.
     using data_callback_t = std::function<void(status_e, const std::string &)>;  ///< Receives a status with file data or a transfer identifier.
 
     /**
@@ -282,9 +343,11 @@ namespace clipboard {
      * @param offset Offset of the first byte.
      * @param length Number of bytes wanted, limited to `MAX_CHUNK_SIZE`.
      * @param compress Whether the client accepts compressed data.
+     * @param pasting Whether the client pastes the files right now. The paste can continue after something else was
+     * copied, but fails when the file has changed since it was copied.
      * @param callback Receives the data. It is compressed when it is smaller than the part of the file.
      */
-    void read_file(std::uint64_t sequence, std::size_t index, std::uint64_t offset, std::size_t length, bool compress, data_callback_t callback);
+    void read_file(std::uint64_t sequence, std::size_t index, std::uint64_t offset, std::size_t length, bool compress, bool pasting, data_callback_t callback);
 
     /**
      * @brief Put a client's text on the host clipboard.
@@ -336,10 +399,50 @@ namespace clipboard {
     void commit(std::string client, std::string id, status_callback_t callback);
 
     /**
-     * @brief Discard an incomplete transfer.
+     * @brief Put a client's files on the host clipboard without their content.
+     * @details The client must call `pull()` to learn which content is wanted.
      *
      * @param client Certificate of the client.
-     * @param id Transfer identifier.
+     * @param entries Validated file list.
+     * @param callback Receives the identifier of the offer.
+     */
+    void offer_deferred(std::string client, std::vector<entry_t> entries, data_callback_t callback);
+
+    /**
+     * @brief Wait until an application on the host reads a file offered by the client.
+     * @details A client answers one request before it waits for the next one. Requests that are still unanswered are
+     * repeated, because the response was probably lost.
+     *
+     * @param client Certificate of the client.
+     * @param callback Receives the request, nothing after the poll timeout, or `not_found` when the client has no offers.
+     */
+    void pull(std::string client, request_callback_t callback);
+
+    /**
+     * @brief Answer a request for the content of an offered file.
+     *
+     * @param client Certificate of the client.
+     * @param id Identifier of the offer.
+     * @param request Identifier of the request.
+     * @param data File data, or `std::nullopt` when the file can't be read.
+     * @param uncompressed_size Original size of compressed data, or `std::nullopt` when the data is not compressed.
+     * @param callback Receives the result. `not_found` means that the data isn't wanted anymore.
+     */
+    void supply(std::string client, std::string id, std::uint32_t request, std::optional<std::string> data, std::optional<std::uint64_t> uncompressed_size, status_callback_t callback);
+
+    /**
+     * @brief Remove all files offered by a client from the host clipboard.
+     *
+     * @param client Certificate of the client.
+     * @param callback Receives the result.
+     */
+    void withdraw(std::string client, status_callback_t callback);
+
+    /**
+     * @brief Discard an incomplete transfer, or fail the paste of offered files.
+     *
+     * @param client Certificate of the client.
+     * @param id Identifier of the transfer or offer.
      * @param callback Receives the result.
      */
     void cancel(std::string client, std::string id, status_callback_t callback);
@@ -372,6 +475,27 @@ namespace clipboard {
       clock_t::time_point deadline;  ///< Time at which an idle transfer is discarded.
     };
 
+    /**
+     * @brief Files offered by a client whose content is transferred when they are pasted.
+     */
+    struct offer_t {
+      std::string client;  ///< Certificate of the client.
+      std::uint64_t number;  ///< Position in the order of all offers.
+      std::vector<entry_t> entries;  ///< Offered files.
+      std::unique_ptr<file_offer_t> files;  ///< Files on the platform clipboard.
+      std::deque<read_request_t> waiting;  ///< Requests that the client hasn't received.
+      std::map<std::uint32_t, read_request_t> sent;  ///< Requests that the client hasn't answered.
+    };
+
+    /**
+     * @brief A client that offers files.
+     */
+    struct provider_t {
+      clock_t::time_point deadline;  ///< Time at which the offers of an absent client are withdrawn.
+      clock_t::time_point pull_deadline;  ///< Time to answer the pull without a request.
+      request_callback_t callback;  ///< Receives the next request. Empty while the client isn't waiting.
+    };
+
     void post(std::function<void()> task);
     void run();
     clock_t::time_point next_deadline() const;
@@ -380,12 +504,18 @@ namespace clipboard {
     void publish(state_t state);
     void answer(const std::string &client, const waiter_t &waiter) const;
     void discard(const std::string &client);
+    status_e begin_offer(const std::string &client, std::vector<entry_t> entries, std::string &id);
+    void add_request(const std::string &id, std::uint32_t request, std::size_t index, std::uint64_t offset);
+    void send_request(const std::string &client);
+    void remove_offers(const std::string &client);
+    offer_t *find_offer(const std::string &client, const std::string &id);
+    status_e answer_request(offer_t &offer, std::uint32_t request, std::optional<std::string> data, std::optional<std::uint64_t> uncompressed_size);
     transfer_t *find_transfer(const std::string &client, const std::string &id);
     status_e begin_transfer(const std::string &client, std::vector<entry_t> entries, std::string &id);
     status_e begin_image_transfer(const std::string &client, std::uint64_t size, std::string &id);
     status_e store_chunk(transfer_t &transfer, std::size_t index, std::uint64_t offset, const std::string &data);
     status_e finish_transfer(const std::string &client, transfer_t &transfer);
-    status_e load_chunk(std::uint64_t sequence, std::size_t index, std::uint64_t offset, std::size_t length, std::string &data);
+    status_e load_chunk(std::uint64_t sequence, std::size_t index, std::uint64_t offset, std::size_t length, bool pasting, std::string &data);
     status_e load_image_chunk(std::size_t index, std::uint64_t offset, std::size_t length, std::string &data) const;
     static void skip_empty_entries(transfer_t &transfer);
 
@@ -404,6 +534,11 @@ namespace clipboard {
     clock_t::time_point last_poll;
     std::map<std::string, waiter_t, std::less<>> waiters;
     std::map<std::string, transfer_t, std::less<>> transfers;
+    bool current_pasted = false;
+    std::deque<state_t> replaced;
+    std::map<std::string, offer_t, std::less<>> offers;
+    std::map<std::string, provider_t, std::less<>> providers;
+    std::uint64_t last_offer = 0;
     std::deque<std::filesystem::path> published;
     bool staging_cleaned = false;
 

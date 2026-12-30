@@ -1067,9 +1067,9 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            The largest total size, in MiB, of files and folders copied at once. Files are transferred as soon as they
-            are copied, and can be pasted once the transfer has finished. They are compressed on slow connections
-            when that makes them smaller. Set to 0 to synchronize text
+            The largest total size, in MiB, of files and folders copied at once. Files are transferred when
+            they are pasted, or as soon as they are copied if the client doesn't support that or is configured to do so.
+            They are compressed on slow connections when that makes them smaller. Set to 0 to synchronize text
             and images only.
             @caution{Applies to Windows only.}
         </td>

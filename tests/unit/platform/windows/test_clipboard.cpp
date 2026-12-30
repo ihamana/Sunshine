@@ -13,6 +13,7 @@
   #include <cstring>
   #include <filesystem>
   #include <functional>
+  #include <future>
   #include <optional>
   #include <string>
   #include <thread>
@@ -23,6 +24,7 @@
 
   // local includes
   #include <src/clipboard.h>
+  #include <src/platform/windows/virtual_files.h>
 
 namespace {
   using namespace std::literals;
@@ -135,6 +137,232 @@ namespace {
         CloseClipboard();
       });
       return data;
+    }
+
+    /**
+     * @brief Get the path to the running test executable.
+     * @return Absolute path.
+     */
+    static std::filesystem::path get_test_path() {
+      std::wstring test_path(32768, L'\0');
+      test_path.resize(GetModuleFileNameW(nullptr, test_path.data(), static_cast<DWORD>(test_path.size())));
+      return test_path;
+    }
+
+    /**
+     * @brief Get the path to the Sunshine executable next to the tests.
+     * @return Path, which may not exist.
+     */
+    static std::filesystem::path get_sunshine() {
+      return get_test_path().parent_path().parent_path() / "sunshine.exe";
+    }
+
+    /**
+     * @brief Get the name of the private desktop.
+     * @return Window station and desktop.
+     */
+    std::wstring get_desktop_name() const {
+      std::array<wchar_t, 256> station_name {};
+      EXPECT_TRUE(GetUserObjectInformationW(station, UOI_NAME, station_name.data(), sizeof(station_name), nullptr));
+      return std::wstring {station_name.data()} + L"\\clipboard";
+    }
+
+    /**
+     * @brief Answers requests for offered files like a client.
+     */
+    struct provider_t {
+      /**
+       * @brief Get the functions that receive the requests.
+       * @return Callbacks for an offer.
+       */
+      clipboard::offer_callbacks_t callbacks() {
+        return {[this](const std::uint32_t request, const std::size_t index, const std::uint64_t offset) {
+                  ++requests;
+                  std::scoped_lock lock {mutex};
+                  answers.push_back(std::async(std::launch::async, [this, request, index, offset]() {
+                    started.wait();
+                    const auto &content = contents.at(index);
+                    offer->supply(request, fail || offset >= content.size() ? std::nullopt : std::optional {content.substr(offset, 100'000)});
+                  }));
+                },
+                [this]() {
+                  finished = true;
+                }};
+      }
+
+      /**
+       * @brief Start answering.
+       * @param created Offer that receives the answers.
+       */
+      void start(std::unique_ptr<clipboard::file_offer_t> created) {
+        offer = std::move(created);
+        start_promise.set_value();
+      }
+
+      std::vector<std::string> contents;
+      std::atomic_int requests {0};
+      std::atomic_bool fail {false};
+      std::atomic_bool finished {false};
+      std::unique_ptr<clipboard::file_offer_t> offer;
+      std::promise<void> start_promise;
+      std::shared_future<void> started = start_promise.get_future().share();
+      std::mutex mutex;
+      std::vector<std::future<void>> answers;
+    };
+
+    /**
+     * @brief Use the clipboard's data object as Explorer does.
+     * @param operation Receives the object.
+     */
+    void use_data_object(const std::function<void(IDataObject *)> &operation) const {
+      run([&]() {
+        ASSERT_TRUE(SUCCEEDED(OleInitialize(nullptr)));
+        IDataObject *object = nullptr;
+        EXPECT_EQ(OleGetClipboard(&object), S_OK);
+        if (object) {
+          operation(object);
+          object->Release();
+        }
+        OleUninitialize();
+      });
+    }
+
+    /**
+     * @brief Open a virtual file.
+     * @param object Data object.
+     * @param index Index of the file.
+     * @param status Receives the result.
+     * @return Stream, or `nullptr` on failure.
+     */
+    static IStream *open_file(IDataObject *object, const LONG index, HRESULT &status) {
+      FORMATETC format {static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileContents")), nullptr, DVASPECT_CONTENT, index, TYMED_ISTREAM};
+      STGMEDIUM medium {};
+      status = object->GetData(&format, &medium);
+      return SUCCEEDED(status) ? medium.pstm : nullptr;
+    }
+
+    /**
+     * @brief Read the names of the virtual files, which starts a paste.
+     * @param object Data object.
+     * @return Relative paths.
+     */
+    static std::vector<std::wstring> read_names(IDataObject *object) {
+      FORMATETC format {static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileGroupDescriptorW")), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+      STGMEDIUM medium {};
+      std::vector<std::wstring> names;
+      if (SUCCEEDED(object->GetData(&format, &medium))) {
+        const auto *group = static_cast<const FILEGROUPDESCRIPTORW *>(GlobalLock(medium.hGlobal));
+        for (UINT i = 0; i < group->cItems; ++i) {
+          names.emplace_back(group->fgd[i].cFileName);
+        }
+        GlobalUnlock(medium.hGlobal);
+        ReleaseStgMedium(&medium);
+      }
+      return names;
+    }
+
+    /**
+     * @brief Read a virtual file to its end.
+     * @param stream Stream to read.
+     * @param status Receives the last result.
+     * @return Content.
+     */
+    static std::string read_stream(IStream *stream, HRESULT &status) {
+      std::string content;
+      std::vector<char> buffer(70'000);
+      for (;;) {
+        ULONG count = 0;
+        status = stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &count);
+        if (FAILED(status) || count == 0) {
+          return content;
+        }
+        content.append(buffer.data(), count);
+      }
+    }
+
+    /**
+     * @brief Paste offered files in every relevant way.
+     * @param provider Provides the content.
+     */
+    void check_offer(provider_t &provider) {
+      // Clipboard synchronization must never read the files itself.
+      EXPECT_EQ(backend->read().kind, kind_e::none);
+      EXPECT_EQ(provider.requests, 0);
+      use_data_object([&](IDataObject *object) {
+        EXPECT_EQ(read_names(object), (std::vector<std::wstring> {L"\u6A94", L"\u6A94\\big", L"empty"}));
+        EXPECT_EQ(provider.requests, 0);
+        auto status = S_OK;
+        EXPECT_EQ(open_file(object, 0, status), nullptr);
+        EXPECT_EQ(open_file(object, 3, status), nullptr);
+        auto *empty = open_file(object, 2, status);
+        ASSERT_NE(empty, nullptr) << std::hex << status;
+        EXPECT_EQ(read_stream(empty, status), "");
+        EXPECT_TRUE(SUCCEEDED(status));
+        empty->Release();
+
+        auto *big = open_file(object, 1, status);
+        ASSERT_NE(big, nullptr) << status;
+        STATSTG stat;
+        EXPECT_EQ(big->Stat(&stat, STATFLAG_NONAME), S_OK);
+        EXPECT_EQ(stat.cbSize.QuadPart, provider.contents[1].size());
+        EXPECT_EQ(read_stream(big, status), provider.contents[1]);
+        LARGE_INTEGER distance;
+        distance.QuadPart = -5;
+        EXPECT_EQ(big->Seek(distance, STREAM_SEEK_END, nullptr), S_OK);
+        EXPECT_EQ(read_stream(big, status), provider.contents[1].substr(provider.contents[1].size() - 5));
+
+        provider.fail = true;
+        EXPECT_EQ(big->Seek({}, STREAM_SEEK_SET, nullptr), S_OK);
+        EXPECT_EQ(read_stream(big, status), "");
+        EXPECT_EQ(status, STG_E_READFAULT);
+        provider.fail = false;
+        big->Release();
+
+        provider.offer->cancel();
+        for (auto i = 0; i < 100 && SUCCEEDED(status = S_OK); ++i) {
+          auto *stream = open_file(object, 1, status);
+          if (!stream) {
+            break;
+          }
+          stream->Release();
+          std::this_thread::sleep_for(10ms);
+        }
+        EXPECT_TRUE(FAILED(status));
+        // The files can be pasted again.
+        EXPECT_EQ(read_names(object).size(), 3);
+        big = open_file(object, 1, status);
+        ASSERT_NE(big, nullptr);
+        EXPECT_EQ(read_stream(big, status), provider.contents[1]);
+        big->Release();
+
+        // Something else is copied during the paste.
+        big = open_file(object, 1, status);
+        ASSERT_NE(big, nullptr);
+        copy({{CF_UNICODETEXT, encode(L"new")}});
+        std::this_thread::sleep_for(700ms);
+        EXPECT_FALSE(provider.finished);
+        EXPECT_EQ(read_stream(big, status), provider.contents[1]);
+        big->Release();
+      });
+      for (auto i = 0; i < 300 && !provider.finished; ++i) {
+        std::this_thread::sleep_for(10ms);
+      }
+      EXPECT_TRUE(provider.finished);
+      EXPECT_EQ(backend->read().text, "new");
+    }
+
+    /**
+     * @brief Create the content for `check_offer()`.
+     * @param provider Receives the content.
+     * @return Matching file list.
+     */
+    static std::vector<clipboard::entry_t> make_files(provider_t &provider) {
+      std::string big;
+      for (auto i = 0; big.size() < 1'000'000; ++i) {
+        big += std::to_string(i) + ' ';
+      }
+      provider.contents = {"", big, ""};
+      return {{"\xE6\xAA\x94", 0, true}, {"\xE6\xAA\x94/big", big.size()}, {"empty", 0}};
     }
 
     HWINSTA original = nullptr;
@@ -287,19 +515,85 @@ namespace {
     EXPECT_TRUE(ran);
   }
 
+  TEST_F(WindowsClipboardTest, OffersFiles) {
+    provider_t provider;
+    const auto entries = make_files(provider);
+    run([&]() {
+      provider.start(backend->offer_files(entries, provider.callbacks()));
+    });
+    ASSERT_NE(provider.offer, nullptr);
+    check_offer(provider);
+    provider.answers.clear();
+  }
+
+  TEST_F(WindowsClipboardTest, WithdrawsOfferedFiles) {
+    provider_t provider;
+    const auto entries = make_files(provider);
+    run([&]() {
+      provider.start(backend->offer_files(entries, provider.callbacks()));
+    });
+    ASSERT_NE(provider.offer, nullptr);
+    provider.offer.reset();
+    run([]() {
+      ASSERT_TRUE(OpenClipboard(nullptr));
+      EXPECT_EQ(CountClipboardFormats(), 0);
+      CloseClipboard();
+    });
+  }
+
+  TEST_F(WindowsClipboardTest, OffersFilesInUserProcess) {
+    const auto sunshine = get_sunshine();
+    if (!std::filesystem::exists(sunshine)) {
+      GTEST_SKIP() << "Sunshine hasn't been built";
+    }
+    // COM can't reach other processes when it was used before the window station changed, as earlier tests did.
+    constexpr auto child_variable = L"SUNSHINE_CLIPBOARD_TEST_CHILD";
+    if (GetEnvironmentVariableW(child_variable, nullptr, 0) == 0) {
+      std::wstring command = L"\"" + get_test_path().wstring() + L"\" --gtest_filter=WindowsClipboardTest.OffersFilesInUserProcess";
+      STARTUPINFOW startup {};
+      startup.cb = sizeof(startup);
+      PROCESS_INFORMATION process {};
+      SetEnvironmentVariableW(child_variable, L"1");
+      const auto created = CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+      SetEnvironmentVariableW(child_variable, nullptr);
+      ASSERT_TRUE(created) << GetLastError();
+      EXPECT_EQ(WaitForSingleObject(process.hProcess, 60000), WAIT_OBJECT_0);
+      DWORD exit_code = 1;
+      EXPECT_TRUE(GetExitCodeProcess(process.hProcess, &exit_code));
+      EXPECT_EQ(exit_code, 0);
+      TerminateProcess(process.hProcess, 1);
+      CloseHandle(process.hThread);
+      CloseHandle(process.hProcess);
+      return;
+    }
+    HANDLE token = nullptr;
+    ASSERT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &token)) << GetLastError();
+    provider_t provider;
+    const auto entries = make_files(provider);
+    provider.start(platf::virtual_files::offer_in_user_process(token, sunshine, get_desktop_name(), entries, provider.callbacks()));
+    ASSERT_NE(provider.offer, nullptr);
+    check_offer(provider);
+    provider.answers.clear();
+
+    provider_t withdrawn;
+    withdrawn.start(platf::virtual_files::offer_in_user_process(token, sunshine, get_desktop_name(), make_files(withdrawn), withdrawn.callbacks()));
+    ASSERT_NE(withdrawn.offer, nullptr);
+    withdrawn.offer.reset();
+    EXPECT_TRUE(withdrawn.finished);
+    EXPECT_EQ(platf::virtual_files::offer_in_user_process(token, "C:\\missing\\sunshine.exe", get_desktop_name(), entries, withdrawn.callbacks()), nullptr);
+    EXPECT_EQ(platf::virtual_files::offer_in_user_process(token, sunshine, get_desktop_name(), {{"../bad", 1}}, withdrawn.callbacks()), nullptr);
+    CloseHandle(token);
+  }
+
   TEST_F(WindowsClipboardTest, ReadsInUserProcess) {
-    std::wstring test_path(32768, L'\0');
-    test_path.resize(GetModuleFileNameW(nullptr, test_path.data(), static_cast<DWORD>(test_path.size())));
-    const auto sunshine = std::filesystem::path {test_path}.parent_path().parent_path() / "sunshine.exe";
+    const auto sunshine = get_sunshine();
     if (!std::filesystem::exists(sunshine)) {
       GTEST_SKIP() << "Sunshine hasn't been built";
     }
     HANDLE token = nullptr;
     ASSERT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &token)) << GetLastError();
 
-    std::array<wchar_t, 256> station_name {};
-    ASSERT_TRUE(GetUserObjectInformationW(station, UOI_NAME, station_name.data(), sizeof(station_name), nullptr));
-    const auto desktop_name = std::wstring {station_name.data()} + L"\\clipboard";
+    const auto desktop_name = get_desktop_name();
 
     const auto read = [&]() {
       std::optional<clipboard::content_t> content;

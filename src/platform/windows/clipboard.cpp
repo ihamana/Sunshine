@@ -30,6 +30,7 @@
 #include "src/platform/common.h"
 #include "src/utility.h"
 #include "utf_utils.h"
+#include "virtual_files.h"
 
 using namespace std::literals;
 
@@ -423,6 +424,20 @@ namespace platf {
         });
       }
 
+      std::unique_ptr<clipboard::file_offer_t> offer_files(const std::vector<clipboard::entry_t> &entries, clipboard::offer_callbacks_t callbacks) override {
+        if (!is_running_as_system()) {
+          return virtual_files::offer(entries, std::move(callbacks));
+        }
+        const auto token = retrieve_users_token(false);
+        if (!token) {
+          return nullptr;
+        }
+        auto close_token = util::fail_guard([token]() {
+          CloseHandle(token);
+        });
+        return virtual_files::offer_in_user_process(token, get_executable(), L"winsta0\\default", entries, std::move(callbacks));
+      }
+
       fs::path staging_root() override {
         if (!is_running_as_system()) {
           std::error_code ec;
@@ -467,6 +482,15 @@ namespace platf {
 
     private:
       /**
+       * @brief Get the path of this program.
+       */
+      static fs::path get_executable() {
+        std::wstring executable(32768, L'\0');
+        executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+        return executable;
+      }
+
+      /**
        * @brief Read the clipboard in a process that belongs to the desktop user.
        * @details Windows hides formats that applications only create on demand from services. This includes the files
        * copied in Explorer, and could include the formats that mark private content.
@@ -481,9 +505,7 @@ namespace platf {
         auto close_token = util::fail_guard([token]() {
           CloseHandle(token);
         });
-        std::wstring executable(32768, L'\0');
-        executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
-        return clipboard::read_in_user_process(token, executable, L"winsta0\\default").value_or(clipboard::content_t {});
+        return clipboard::read_in_user_process(token, get_executable(), L"winsta0\\default").value_or(clipboard::content_t {});
       }
 
       /**
@@ -748,39 +770,15 @@ namespace clipboard {
     });
     SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
 
-    // Inherit nothing but the pipe, because the user must not get access to any handle of the service.
-    SIZE_T size = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-    std::vector<std::byte> buffer(size);
-    STARTUPINFOEXW startup {};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdOutput = write_pipe;
-    startup.StartupInfo.lpDesktop = desktop.data();
-    startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
-    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size)) {
+    const auto process = platf::virtual_files::start_user_process(token, executable, std::move(desktop), READER_ARGUMENT, nullptr, write_pipe);
+    if (!process) {
       return std::nullopt;
     }
-    auto delete_attributes = util::fail_guard([&startup]() {
-      DeleteProcThreadAttributeList(startup.lpAttributeList);
-    });
-    if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &write_pipe, sizeof(write_pipe), nullptr, nullptr)) {
-      return std::nullopt;
-    }
-
-    auto command = L"\"" + executable.wstring() + L"\" " + utf_utils::from_utf8(std::string {READER_ARGUMENT});
-    PROCESS_INFORMATION process {};
-    if (!CreateProcessAsUserW(token, executable.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &process)) {
-      const auto start_error = GetLastError();
-      BOOST_LOG(error) << "Clipboard: couldn't start the process that reads the clipboard: "sv << start_error;
-      return std::nullopt;
-    }
-    CloseHandle(process.hThread);
     CloseHandle(std::exchange(write_pipe, nullptr));
-    auto close_process = util::fail_guard([&process]() {
+    auto close_process = util::fail_guard([process]() {
       // This has no effect on a process that has already finished.
-      TerminateProcess(process.hProcess, 1);
-      CloseHandle(process.hProcess);
+      TerminateProcess(process, 1);
+      CloseHandle(process);
     });
 
     std::string output;
@@ -809,7 +807,7 @@ namespace clipboard {
     }
 
     DWORD exit_code = 1;
-    if (WaitForSingleObject(process.hProcess, 5000) != WAIT_OBJECT_0 || !GetExitCodeProcess(process.hProcess, &exit_code) || exit_code != 0) {
+    if (WaitForSingleObject(process, 5000) != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &exit_code) || exit_code != 0) {
       BOOST_LOG(warning) << "Clipboard: the process that reads the clipboard failed: "sv << exit_code;
       return std::nullopt;
     }

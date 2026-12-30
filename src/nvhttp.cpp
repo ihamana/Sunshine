@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -1733,7 +1734,7 @@ namespace nvhttp {
         response->write(SimpleWeb::StatusCode::client_error_bad_request);
         return;
       }
-      service.read_file(*sequence, *index, *offset, *length, get_number_arg(args, "compress") == 1, [response](const clipboard::status_e status, const std::string &data) {
+      service.read_file(*sequence, *index, *offset, *length, get_number_arg(args, "compress") == 1, get_number_arg(args, "paste") == 1, [response](const clipboard::status_e status, const std::string &data) {
         response->write(clipboard_status_code(status), data, {{"Content-Type", "application/octet-stream"}});
       });
     });
@@ -1742,7 +1743,7 @@ namespace nvhttp {
       service.set_text(client, request->content.string(), respond(response));
     });
 
-    add("^/clipboard/offer$", "POST", [&service](const auto &client, const auto &response, const auto &request, const auto &) {
+    add("^/clipboard/offer$", "POST", [&service](const auto &client, const auto &response, const auto &request, const auto &args) {
       const auto respond_id = [response](const clipboard::status_e status, const std::string &id) {
         response->write(clipboard_status_code(status), status == clipboard::status_e::ok ? id : std::string {});
       };
@@ -1750,7 +1751,11 @@ namespace nvhttp {
       if (const auto image_size = clipboard::parse_image_offer(body)) {
         service.offer_image(client, *image_size, respond_id);
       } else if (auto entries = clipboard::parse_offer(body)) {
-        service.offer(client, std::move(*entries), respond_id);
+        if (get_number_arg(args, "paste") == 1) {
+          service.offer_deferred(client, std::move(*entries), respond_id);
+        } else {
+          service.offer(client, std::move(*entries), respond_id);
+        }
       } else {
         response->write(SimpleWeb::StatusCode::client_error_bad_request);
       }
@@ -1766,6 +1771,35 @@ namespace nvhttp {
         return;
       }
       service.write_chunk(client, get_arg(args, "transfer", ""), *index, *offset, request->content.string(), uncompressed_size, respond(response));
+    });
+
+    add("^/clipboard/pull$", "GET", [&service, is_streaming](const auto &client, const auto &response, const auto &, const auto &) {
+      service.pull(client, [response, client, is_streaming](const clipboard::status_e status, const std::optional<clipboard::read_request_t> &wanted) {
+        // The stream may have ended while the request was waiting.
+        if (!is_streaming(client)) {
+          response->write(SimpleWeb::StatusCode::client_error_forbidden);
+          return;
+        }
+        response->write(clipboard_status_code(status), clipboard::to_json(wanted), {{"Content-Type", "application/json"}});
+      });
+    });
+
+    add("^/clipboard/supply$", "POST", [&service, respond](const auto &client, const auto &response, const auto &request, const auto &args) {
+      const auto number = get_number_arg(args, "request");
+      const auto uncompressed_size = get_number_arg(args, "size");
+      if (!number || *number > std::numeric_limits<std::uint32_t>::max() || (args.contains("size") && !uncompressed_size)) {
+        response->write(SimpleWeb::StatusCode::client_error_bad_request);
+        return;
+      }
+      auto data = std::optional {request->content.string()};
+      if (get_number_arg(args, "failed") == 1) {
+        data.reset();
+      }
+      service.supply(client, get_arg(args, "offer", ""), static_cast<std::uint32_t>(*number), std::move(data), uncompressed_size, respond(response));
+    });
+
+    add("^/clipboard/withdraw$", "POST", [&service, respond](const auto &client, const auto &response, const auto &, const auto &) {
+      service.withdraw(client, respond(response));
     });
 
     add("^/clipboard/commit$", "POST", [&service, respond](const auto &client, const auto &response, const auto &, const auto &args) {

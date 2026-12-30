@@ -46,6 +46,17 @@ namespace {
   using clipboard::status_e;
 
   /**
+   * @brief Files offered on the fake clipboard.
+   */
+  struct fake_offer_state_t {
+    std::vector<clipboard::entry_t> entries;  ///< Offered files.
+    clipboard::offer_callbacks_t callbacks;  ///< Reports events to the service.
+    std::vector<std::pair<std::uint32_t, std::optional<std::string>>> answers;  ///< Answered requests.
+    int cancellations = 0;  ///< Number of canceled pastes.
+    bool withdrawn = false;  ///< Whether the service removed the files.
+  };
+
+  /**
    * @brief Clipboard content shared between a test and its fake backend.
    */
   struct fake_clipboard_t {
@@ -57,6 +68,7 @@ namespace {
     std::atomic_bool writable {true};  ///< Whether writes succeed.
     std::atomic_int reads {0};  ///< Number of times the content was read.
     std::function<void()> on_change;  ///< Notifies the service.
+    std::vector<fake_offer_state_t> offers;  ///< Files offered so far.
 
     /**
      * @brief Simulate an application copying content.
@@ -70,6 +82,36 @@ namespace {
       }
       on_change();
     }
+  };
+
+  /**
+   * @brief Records what the service does with offered files.
+   */
+  class fake_offer_t: public clipboard::file_offer_t {
+  public:
+    fake_offer_t(std::shared_ptr<fake_clipboard_t> clipboard, const std::size_t number):
+        clipboard {std::move(clipboard)},
+        number {number} {
+    }
+
+    ~fake_offer_t() override {
+      std::scoped_lock lock {clipboard->mutex};
+      clipboard->offers[number].withdrawn = true;
+    }
+
+    void supply(const std::uint32_t request, std::optional<std::string> data) override {
+      std::scoped_lock lock {clipboard->mutex};
+      clipboard->offers[number].answers.emplace_back(request, std::move(data));
+    }
+
+    void cancel() override {
+      std::scoped_lock lock {clipboard->mutex};
+      ++clipboard->offers[number].cancellations;
+    }
+
+  private:
+    std::shared_ptr<fake_clipboard_t> clipboard;
+    std::size_t number;
   };
 
   /**
@@ -102,6 +144,15 @@ namespace {
 
     bool write_image(const std::string &png) override {
       return write({kind_e::image, {}, {}, png});
+    }
+
+    std::unique_ptr<clipboard::file_offer_t> offer_files(const std::vector<clipboard::entry_t> &entries, clipboard::offer_callbacks_t callbacks) override {
+      if (!write({})) {
+        return nullptr;
+      }
+      std::scoped_lock lock {clipboard->mutex};
+      clipboard->offers.push_back({entries, std::move(callbacks), {}, 0, false});
+      return std::make_unique<fake_offer_t>(clipboard, clipboard->offers.size() - 1);
     }
 
     fs::path staging_root() override {
@@ -219,9 +270,9 @@ namespace {
       return promise->get_future().get();
     }
 
-    std::pair<status_e, std::string> read(std::uint64_t sequence, std::size_t index, std::uint64_t offset, std::size_t length, bool compress = false) {
+    std::pair<status_e, std::string> read(std::uint64_t sequence, std::size_t index, std::uint64_t offset, std::size_t length, bool compress = false, bool pasting = false) {
       auto promise = std::make_shared<std::promise<std::pair<status_e, std::string>>>();
-      service->read_file(sequence, index, offset, length, compress, [promise](const status_e status, const std::string &data) {
+      service->read_file(sequence, index, offset, length, compress, pasting, [promise](const status_e status, const std::string &data) {
         promise->set_value({status, data});
       });
       return promise->get_future().get();
@@ -231,6 +282,40 @@ namespace {
       return wait([&](auto callback) {
         service->write_chunk(client, id, index, offset, data, uncompressed_size, std::move(callback));
       });
+    }
+
+    std::pair<status_e, std::string> offer_deferred(const std::string &client, std::vector<clipboard::entry_t> entries) {
+      auto promise = std::make_shared<std::promise<std::pair<status_e, std::string>>>();
+      service->offer_deferred(client, std::move(entries), [promise](const status_e status, const std::string &id) {
+        promise->set_value({status, id});
+      });
+      return promise->get_future().get();
+    }
+
+    using pull_result_t = std::pair<status_e, std::optional<clipboard::read_request_t>>;
+
+    std::future<pull_result_t> pull(const std::string &client) {
+      auto promise = std::make_shared<std::promise<pull_result_t>>();
+      service->pull(client, [promise](const status_e status, const auto &request) {
+        promise->set_value({status, request});
+      });
+      return promise->get_future();
+    }
+
+    status_e supply(const std::string &client, const clipboard::read_request_t &request, std::optional<std::string> data, std::optional<std::uint64_t> uncompressed_size = std::nullopt) {
+      return wait([&](auto callback) {
+        service->supply(client, request.offer, request.request, std::move(data), uncompressed_size, std::move(callback));
+      });
+    }
+
+    /**
+     * @brief Get a copy of the state of an offer.
+     * @param number Position in the order of all offers.
+     * @return State of the offer.
+     */
+    fake_offer_state_t offered(const std::size_t number) const {
+      std::scoped_lock lock {fake->mutex};
+      return fake->offers.at(number);
     }
 
     status_e commit(const std::string &client, const std::string &id) {
@@ -373,7 +458,7 @@ namespace {
 
   TEST_F(ClipboardServiceTest, ReportsSupport) {
     start();
-    EXPECT_EQ(service->support(), clipboard::SUPPORT_TEXT | clipboard::SUPPORT_IMAGES | clipboard::SUPPORT_FILES | clipboard::SUPPORT_COMPRESSION);
+    EXPECT_EQ(service->support(), clipboard::SUPPORT_TEXT | clipboard::SUPPORT_IMAGES | clipboard::SUPPORT_FILES | clipboard::SUPPORT_COMPRESSION | clipboard::SUPPORT_DEFERRED_FILES);
     options.max_file_bytes = 0;
     start();
     EXPECT_EQ(service->support(), clipboard::SUPPORT_TEXT | clipboard::SUPPORT_IMAGES);
@@ -703,6 +788,162 @@ namespace {
     EXPECT_TRUE(fs::exists(fake->staging / ids[2]));
   }
 
+  TEST_F(ClipboardServiceTest, TransfersOfferedFilesWhenPasted) {
+    start();
+    const auto [status, id] = offer_deferred("a", {{"folder", 0, true}, {"folder/file", 10}});
+    ASSERT_EQ(status, status_e::ok);
+    EXPECT_EQ(offered(0).entries.size(), 2);
+    EXPECT_FALSE(fs::exists(fake->staging));
+
+    auto pending = pull("a");
+    EXPECT_EQ(pending.wait_for(50ms), std::future_status::timeout);
+    offered(0).callbacks.on_request(7, 1, 0);
+    const auto [pull_status, request] = pending.get();
+    EXPECT_EQ(pull_status, status_e::ok);
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->offer, id);
+    EXPECT_EQ(request->index, 1);
+    EXPECT_EQ(request->length, 10);
+
+    // Only the client that offered the files may answer.
+    EXPECT_EQ(supply("b", *request, "12345"), status_e::not_found);
+    EXPECT_EQ(supply("a", *request, "12345"), status_e::ok);
+    EXPECT_EQ(supply("a", *request, "12345"), status_e::not_found);
+    offered(0).callbacks.on_request(8, 1, 5);
+    const auto next = pull("a").get().second;
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->offset, 5);
+    EXPECT_EQ(next->length, 5);
+    EXPECT_EQ(supply("a", *next, std::nullopt), status_e::ok);
+    const auto answers = offered(0).answers;
+    ASSERT_EQ(answers.size(), 2);
+    EXPECT_EQ(answers[0], std::pair(7U, std::optional("12345"s)));
+    EXPECT_EQ(answers[1], std::pair(8U, std::optional<std::string>()));
+
+    EXPECT_EQ(wait([&](auto callback) {
+                service->cancel("a", id, std::move(callback));
+              }),
+              status_e::ok);
+    EXPECT_EQ(offered(0).cancellations, 1);
+    EXPECT_FALSE(offered(0).withdrawn);
+    pending = pull("a");
+    EXPECT_EQ(wait([&](auto callback) {
+                service->withdraw("a", std::move(callback));
+              }),
+              status_e::ok);
+    EXPECT_TRUE(offered(0).withdrawn);
+    EXPECT_EQ(pending.get().first, status_e::not_found);
+    EXPECT_EQ(pull("a").get().first, status_e::not_found);
+  }
+
+  TEST_F(ClipboardServiceTest, OtherClientsDoNotSeeOfferedFiles) {
+    start();
+    const auto sequence = poll("b", 0).sequence;
+    ASSERT_EQ(offer_deferred("a", {{"file", 1}}).first, status_e::ok);
+    const auto state = poll("b", sequence);
+    EXPECT_NE(state.sequence, sequence);
+    EXPECT_EQ(state.kind, kind_e::none);
+  }
+
+  TEST_F(ClipboardServiceTest, RejectsInvalidRequestsAndAnswersForOfferedFiles) {
+    start();
+    ASSERT_EQ(offer_deferred("a", {{"folder", 0, true}, {"file", 10}}).first, status_e::ok);
+    const auto callbacks = offered(0).callbacks;
+    callbacks.on_request(1, 0, 0);
+    callbacks.on_request(2, 1, 10);
+    callbacks.on_request(3, 2, 0);
+    callbacks.on_request(4, 1, 0);
+    auto request = pull("a").get().second;
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->request, 4);
+    EXPECT_EQ(supply("a", *request, "12345678901"), status_e::bad_request);
+    callbacks.on_request(5, 1, 0);
+    request = pull("a").get().second;
+    ASSERT_TRUE(request);
+    EXPECT_EQ(supply("a", *request, "damaged", 10), status_e::bad_request);
+    callbacks.on_request(6, 1, 0);
+    request = pull("a").get().second;
+    ASSERT_TRUE(request);
+    EXPECT_EQ(supply("a", *request, ""), status_e::bad_request);
+    const auto answers = offered(0).answers;
+    ASSERT_EQ(answers.size(), 6);
+    EXPECT_TRUE(std::ranges::none_of(answers, [](const auto &answer) {
+      return answer.second.has_value();
+    }));
+  }
+
+  TEST_F(ClipboardServiceTest, RepeatsLostRequests) {
+    start();
+    ASSERT_EQ(offer_deferred("a", {{"file", 10}}).first, status_e::ok);
+    offered(0).callbacks.on_request(1, 0, 0);
+    ASSERT_TRUE(pull("a").get().second);
+    const auto repeated = pull("a").get().second;
+    ASSERT_TRUE(repeated);
+    EXPECT_EQ(repeated->request, 1);
+    EXPECT_EQ(supply("a", *repeated, "1234567890"), status_e::ok);
+
+    auto old = pull("a");
+    auto superseding = pull("a");
+    EXPECT_FALSE(old.get().second);
+    offered(0).callbacks.on_request(2, 0, 5);
+    EXPECT_TRUE(superseding.get().second);
+  }
+
+  TEST_F(ClipboardServiceTest, WithdrawsFilesOfAbsentClients) {
+    options.poll_timeout = 20ms;
+    options.transfer_timeout = 100ms;
+    start();
+    ASSERT_EQ(offer_deferred("a", {{"file", 10}}).first, status_e::ok);
+    const auto [status, request] = pull("a").get();
+    EXPECT_EQ(status, status_e::ok);
+    EXPECT_FALSE(request);
+    EXPECT_FALSE(offered(0).withdrawn);
+    for (auto i = 0; i < 200 && !offered(0).withdrawn; ++i) {
+      std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_TRUE(offered(0).withdrawn);
+  }
+
+  TEST_F(ClipboardServiceTest, LimitsOfferedFiles) {
+    start();
+    EXPECT_EQ(offer_deferred("a", {{"file", 1001}}).first, status_e::too_large);
+    EXPECT_EQ(offer_deferred("a", {{std::string(200, 'a') + '/' + std::string(59, 'b'), 1}}).first, status_e::bad_request);
+    fake->writable = false;
+    EXPECT_EQ(offer_deferred("a", {{"file", 1}}).first, status_e::failed);
+    fake->writable = true;
+    for (auto i = 0; i < 5; ++i) {
+      ASSERT_EQ(offer_deferred("a", {{"file", 1}}).first, status_e::ok);
+    }
+    EXPECT_TRUE(offered(0).withdrawn);
+    EXPECT_FALSE(offered(1).withdrawn);
+    offered(1).callbacks.on_finished();
+    EXPECT_EQ(pull("a").wait_for(50ms), std::future_status::timeout);
+    EXPECT_TRUE(offered(1).withdrawn);
+  }
+
+  TEST_F(ClipboardServiceTest, PastesCopiedFilesAfterAnotherCopy) {
+    start();
+    const auto file = scratch / "source" / "file";
+    std::ofstream {file, std::ios::binary} << "content";
+    const auto sequence = poll("a", 0).sequence;
+    auto change = poll_async("a", sequence);
+    fake->copy({kind_e::files, {}, {file}});
+    const auto files = change.get();
+    ASSERT_EQ(files.kind, kind_e::files);
+    EXPECT_EQ(read(files.sequence, 0, 0, 3, false, true), std::pair(status_e::ok, "con"s));
+
+    change = poll_async("a", files.sequence);
+    fake->copy({kind_e::text, "text", {}});
+    EXPECT_EQ(change.get().kind, kind_e::text);
+    EXPECT_EQ(read(files.sequence, 0, 3, 4, false, true), std::pair(status_e::ok, "tent"s));
+    EXPECT_EQ(read(files.sequence, 0, 3, 4).first, status_e::conflict);
+
+    // The file keeps its size but not its content.
+    std::ofstream {file, std::ios::binary} << "CHANGED";
+    fs::last_write_time(file, fs::last_write_time(file) + 5s);
+    EXPECT_EQ(read(files.sequence, 0, 3, 4, false, true).first, status_e::failed);
+  }
+
   TEST_F(ClipboardServiceTest, StopDropsPendingCallbacks) {
     start();
     const auto base = poll("a", 0);
@@ -849,6 +1090,32 @@ namespace {
     EXPECT_EQ(state["files"][0]["path"], "host.bin");
     sequence = state["seq"].get<std::uint64_t>();
     EXPECT_EQ(request(*client, "GET", std::format("/clipboard/file?seq={}&index=0&offset=1&length=100", sequence)), std::pair("200"s, "\x02host"s));
+  }
+
+  TEST_F(ClipboardHttpsTest, TransfersFilesWhenPasted) {
+    const auto client = connect("first");
+    EXPECT_EQ(request(*client, "GET", "/clipboard/pull").first, "404");
+    const auto [status, id] = request(*client, "POST", "/clipboard/offer?paste=1", R"({"files":[{"path":"a.bin","size":4}]})");
+    ASSERT_EQ(status, "200");
+    const auto callbacks = offered(0).callbacks;
+    callbacks.on_request(1, 0, 0);
+    const auto wanted = nlohmann::json::parse(request(*client, "GET", "/clipboard/pull").second);
+    EXPECT_EQ(wanted["offer"], id);
+    EXPECT_EQ(wanted["request"], 1);
+    EXPECT_EQ(wanted["index"], 0);
+    EXPECT_EQ(wanted["offset"], 0);
+    EXPECT_EQ(wanted["length"], 4);
+    EXPECT_EQ(request(*client, "POST", "/clipboard/supply?offer=" + id, "abcd").first, "400");
+    EXPECT_EQ(request(*client, "POST", "/clipboard/supply?request=1&offer=" + id, "abcd").first, "200");
+    callbacks.on_request(2, 0, 0);
+    request(*client, "GET", "/clipboard/pull");
+    EXPECT_EQ(request(*client, "POST", "/clipboard/supply?failed=1&request=2&offer=" + id).first, "200");
+    const auto answers = offered(0).answers;
+    ASSERT_EQ(answers.size(), 2);
+    EXPECT_EQ(answers[0].second, "abcd");
+    EXPECT_FALSE(answers[1].second);
+    EXPECT_EQ(request(*client, "POST", "/clipboard/withdraw").first, "200");
+    EXPECT_TRUE(offered(0).withdrawn);
   }
 
   TEST_F(ClipboardHttpsTest, TransfersCompressedFiles) {
